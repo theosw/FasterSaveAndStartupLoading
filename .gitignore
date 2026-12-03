@@ -1,0 +1,19 @@
+# Build & packaging outputs
+build/
+dist/
+out/
+
+# Local verification logs & backups
+verification/
+*.bak
+*.log
+
+# Visual Studio / IDE / CMake local files
+.vs/
+.vscode/
+CMakeUserPresets.json
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
