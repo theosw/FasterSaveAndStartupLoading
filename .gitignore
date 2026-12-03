@@ -3,10 +3,13 @@ build/
 dist/
 out/
 
-# Local verification logs & backups
+# Local verification logs, backups & Nexus publishing files
 verification/
 *.bak
 *.log
+.nexus.json
+NEXUS_DESCRIPTION.md
+NEXUS_DESCRIPTION.bbcode.txt
 
 # Visual Studio / IDE / CMake local files
 .vs/
