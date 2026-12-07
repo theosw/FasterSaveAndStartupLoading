@@ -73,7 +73,30 @@ namespace plo::pfm
             out = a + b;
             return true;
         }
+
+        std::atomic<std::uint64_t> g_globalStreamsGen{ 1 };
+
+        struct TlsStreamSlot
+        {
+            const MappedStreamTable* table = nullptr;
+            FILE* fp = nullptr;
+            void* stream = nullptr;
+            std::uint64_t gen = 0;
+        };
+        thread_local TlsStreamSlot t_streamCache{};
     }  // namespace
+
+    MappedStreamTable::Stream* MappedStreamTable::FindStreamSharedLocked(FILE* fp) const noexcept
+    {
+        const std::uint64_t gen = g_globalStreamsGen.load(std::memory_order_acquire);
+        if (t_streamCache.table == this && t_streamCache.gen == gen && t_streamCache.fp == fp) {
+            return static_cast<Stream*>(t_streamCache.stream);
+        }
+        auto it = m_streams.find(fp);
+        if (it == m_streams.end()) return nullptr;
+        t_streamCache = { this, fp, it->second, gen };
+        return it->second;
+    }
 
     MappedStreamTable::~MappedStreamTable()
     {
@@ -82,6 +105,7 @@ namespace plo::pfm
             delete stream;
         }
         m_streams.clear();
+        g_globalStreamsGen.fetch_add(1, std::memory_order_acq_rel);
         m_trackedCount.store(0, std::memory_order_release);
     }
 
@@ -93,6 +117,7 @@ namespace plo::pfm
             delete stream;
         }
         m_streams.clear();
+        g_globalStreamsGen.fetch_add(1, std::memory_order_acq_rel);
         m_trackedCount.store(0, std::memory_order_release);
         for (auto& [key, map] : m_maps) {
             if (map.base) {
@@ -124,6 +149,14 @@ namespace plo::pfm
         m_cfg = cfg;
         if (m_cfg.compareFirst < 0) m_cfg.compareFirst = 0;
         if (m_cfg.sampleEvery < 0) m_cfg.sampleEvery = 0;
+        if (m_cfg.sampleEvery > 0) {
+            const auto s = static_cast<std::uint64_t>(m_cfg.sampleEvery);
+            m_samplePow2 = (s & (s - 1ull)) == 0ull;
+            m_sampleMask = s - 1ull;
+        } else {
+            m_samplePow2 = false;
+            m_sampleMask = 0;
+        }
         m_logFn = std::move(logFn);
         m_iatCheckFn = std::move(iatCheckFn);
         m_onIatTamperFn = std::move(onIatTamperFn);
@@ -334,6 +367,7 @@ namespace plo::pfm
                 delete it->second;
                 it->second = raw;
             }
+            g_globalStreamsGen.fetch_add(1, std::memory_order_acq_rel);
             m_stats.mappedOpens.fetch_add(1, std::memory_order_relaxed);
         } catch (...) {
             m_stats.mapFailed.fetch_add(1, std::memory_order_relaxed);
@@ -361,6 +395,7 @@ namespace plo::pfm
         if (auto it = m_streams.find(fp); it != m_streams.end()) {
             Stream* s = it->second;
             m_streams.erase(it);
+            g_globalStreamsGen.fetch_add(1, std::memory_order_acq_rel);
             m_trackedCount.fetch_sub(1, std::memory_order_release);
             delete s;
         }
@@ -374,6 +409,7 @@ namespace plo::pfm
             delete s;
         }
         m_streams.clear();
+        g_globalStreamsGen.fetch_add(1, std::memory_order_acq_rel);
         m_trackedCount.store(0, std::memory_order_release);
     }
 
@@ -424,6 +460,7 @@ namespace plo::pfm
         }
         if (outSyncFailed) *outSyncFailed = !syncOk;
         m_streams.erase(it);
+        g_globalStreamsGen.fetch_add(1, std::memory_order_acq_rel);
         m_trackedCount.fetch_sub(1, std::memory_order_release);
         delete s;
         m_stats.handedBack.fetch_add(1, std::memory_order_relaxed);
@@ -443,6 +480,7 @@ namespace plo::pfm
             m_stats.handedBack.fetch_add(1, std::memory_order_relaxed);
         }
         m_streams.clear();
+        g_globalStreamsGen.fetch_add(1, std::memory_order_acq_rel);
         m_trackedCount.store(0, std::memory_order_release);
     }
 
@@ -452,6 +490,7 @@ namespace plo::pfm
         auto it = m_streams.find(fp);
         if (it != m_streams.end() && it->second == expectedStream) {
             m_streams.erase(it);
+            g_globalStreamsGen.fetch_add(1, std::memory_order_acq_rel);
             m_trackedCount.fetch_sub(1, std::memory_order_release);
             delete expectedStream;
             m_stats.handedBack.fetch_add(1, std::memory_order_relaxed);
@@ -485,7 +524,7 @@ namespace plo::pfm
 
         if (size == 0 || count == 0) {
             SrwSharedGuard tblGuard(m_table);
-            if (m_streams.find(fp) == m_streams.end()) return false;
+            if (!FindStreamSharedLocked(fp)) return false;
             outItems = 0;
             return true;
         }
@@ -504,9 +543,8 @@ namespace plo::pfm
 
         {
             SrwSharedGuard tblGuard(m_table);
-            auto it = m_streams.find(fp);
-            if (it == m_streams.end()) return false;
-            Stream* s = it->second;
+            Stream* s = FindStreamSharedLocked(fp);
+            if (!s) return false;
 
             SrwExclusiveGuard streamGuard(s->lock);
             if (s->handedOffDirect || !m_on.load(std::memory_order_acquire)) {
@@ -521,7 +559,9 @@ namespace plo::pfm
 
                 const bool shouldCheck =
                     (k < static_cast<std::uint64_t>(m_cfg.compareFirst) ||
-                     (m_cfg.sampleEvery > 0 && (k % static_cast<std::uint64_t>(m_cfg.sampleEvery)) == 0));
+                     (m_cfg.sampleEvery > 0 &&
+                      (m_samplePow2 ? ((k & m_sampleMask) == 0ull)
+                                    : ((k % static_cast<std::uint64_t>(m_cfg.sampleEvery)) == 0ull))));
 
                 if (shouldCheck && m_iatCheckFn && !m_iatCheckFn()) {
                     m_stats.iatTamperDetected.fetch_add(1, std::memory_order_relaxed);
@@ -657,9 +697,8 @@ namespace plo::pfm
         }
 
         SrwSharedGuard tblGuard(m_table);
-        auto it = m_streams.find(fp);
-        if (it == m_streams.end()) return false;
-        Stream* s = it->second;
+        Stream* s = FindStreamSharedLocked(fp);
+        if (!s) return false;
 
         SrwExclusiveGuard streamGuard(s->lock);
         if (s->handedOffDirect) {
@@ -704,9 +743,8 @@ namespace plo::pfm
         }
 
         SrwSharedGuard tblGuard(m_table);
-        auto it = m_streams.find(fp);
-        if (it == m_streams.end()) return false;
-        Stream* s = it->second;
+        Stream* s = FindStreamSharedLocked(fp);
+        if (!s) return false;
         SrwSharedGuard streamGuard(s->lock);
         if (s->handedOffDirect) {
             streamGuard.Release();
@@ -739,9 +777,8 @@ namespace plo::pfm
         }
 
         SrwSharedGuard tblGuard(m_table);
-        auto it = m_streams.find(fp);
-        if (it == m_streams.end()) return false;
-        Stream* s = it->second;
+        Stream* s = FindStreamSharedLocked(fp);
+        if (!s) return false;
         SrwSharedGuard streamGuard(s->lock);
         if (s->handedOffDirect) {
             streamGuard.Release();
@@ -768,14 +805,13 @@ namespace plo::pfm
         }
 
         SrwSharedGuard tblGuard(m_table);
-        auto it = m_streams.find(fp);
-        if (it == m_streams.end()) return false;
+        Stream* s = FindStreamSharedLocked(fp);
+        if (!s) return false;
         if (!outPos) {
             SetHostErrno(EINVAL);
             outResult = -1;
             return true;
         }
-        Stream* s = it->second;
         SrwSharedGuard streamGuard(s->lock);
         if (s->handedOffDirect) {
             streamGuard.Release();
@@ -819,9 +855,8 @@ namespace plo::pfm
         }
 
         SrwSharedGuard tblGuard(m_table);
-        auto it = m_streams.find(fp);
-        if (it == m_streams.end()) return false;
-        Stream* s = it->second;
+        Stream* s = FindStreamSharedLocked(fp);
+        if (!s) return false;
         SrwSharedGuard streamGuard(s->lock);
         if (s->handedOffDirect) {
             streamGuard.Release();
@@ -841,7 +876,7 @@ namespace plo::pfm
             return false;
         }
         SrwSharedGuard tblGuard(m_table);
-        if (m_streams.find(fp) == m_streams.end()) return false;
+        if (!FindStreamSharedLocked(fp)) return false;
         outErr = m_crt.ferror ? m_crt.ferror(fp) : 0;
         return true;
     }
@@ -855,9 +890,8 @@ namespace plo::pfm
         }
 
         SrwSharedGuard tblGuard(m_table);
-        auto it = m_streams.find(fp);
-        if (it == m_streams.end()) return false;
-        Stream* s = it->second;
+        Stream* s = FindStreamSharedLocked(fp);
+        if (!s) return false;
         SrwExclusiveGuard streamGuard(s->lock);
         s->eof = false;
         if (m_crt.clearerr) m_crt.clearerr(fp);
@@ -881,9 +915,8 @@ namespace plo::pfm
         bool needHandBack = false;
         {
             SrwSharedGuard tblGuard(m_table);
-            auto it = m_streams.find(fp);
-            if (it == m_streams.end()) return false;
-            Stream* s = it->second;
+            Stream* s = FindStreamSharedLocked(fp);
+            if (!s) return false;
 
             SrwExclusiveGuard streamGuard(s->lock);
             if (s->handedOffDirect) {
@@ -933,13 +966,12 @@ namespace plo::pfm
         bool needHandBack = false;
         {
             SrwSharedGuard tblGuard(m_table);
-            auto it = m_streams.find(fp);
-            if (it == m_streams.end()) return false;
+            Stream* s = FindStreamSharedLocked(fp);
+            if (!s) return false;
             if (!buf || n <= 0) {
                 outResult = nullptr;
                 return true;
             }
-            Stream* s = it->second;
             SrwExclusiveGuard streamGuard(s->lock);
             if (s->handedOffDirect) {
                 needHandBack = true;

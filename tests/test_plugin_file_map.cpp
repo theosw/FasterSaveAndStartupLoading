@@ -557,6 +557,65 @@ namespace
 
         std::filesystem::remove(path);
     }
+
+    void TestTlsStreamCacheAndSamplingMasks()
+    {
+        std::vector<std::uint8_t> dataA(2048);
+        std::vector<std::uint8_t> dataB(2048);
+        for (std::size_t i = 0; i < dataA.size(); ++i) {
+            dataA[i] = static_cast<std::uint8_t>((i * 7 + 1) & 0xFF);
+            dataB[i] = static_cast<std::uint8_t>((i * 13 + 9) & 0xFF);
+        }
+        const auto pathA = MakeTempFile(TempTestDir() / L"tls_a.esp", dataA);
+        const auto pathB = MakeTempFile(TempTestDir() / L"tls_b.esp", dataB);
+
+        // 1. Sequential table instances on the same thread must NOT alias TLS stream cache entries.
+        {
+            plo::pfm::MappedStreamTable tbl1;
+            plo::pfm::MappedStreamTable tbl2;
+            tbl1.Configure(MakeRealStdio(), { true, 4, 8 });   // pow2 mask
+            tbl2.Configure(MakeRealStdio(), { true, 4, 7 });   // non-pow2 modulo
+            tbl1.SetActive(true);
+            tbl2.SetActive(true);
+
+            FILE* fpA = _wfopen(pathA.c_str(), L"rb");
+            FILE* fpB = _wfopen(pathB.c_str(), L"rb");
+            tbl1.TrackOpen(fpA, pathA.c_str(), true);
+            tbl2.TrackOpen(fpB, pathB.c_str(), true);
+
+            // Warm TLS slot on tbl1 with fpA, then read fpB on tbl2, then back to fpA on tbl1.
+            std::uint8_t buf[32]{};
+            std::size_t items = 0;
+            for (int i = 0; i < 20; ++i) {
+                EXPECT(tbl1.TryFread(buf, 1, 16, fpA, items) && items == 16);
+                EXPECT(std::memcmp(buf, dataA.data() + i * 16, 16) == 0);
+                EXPECT(tbl2.TryFread(buf, 1, 16, fpB, items) && items == 16);
+                EXPECT(std::memcmp(buf, dataB.data() + i * 16, 16) == 0);
+            }
+            // Pow2 (SampleEvery=8): k=0..3 (4 compareFirst) + k=8,16 -> 6 checks
+            EXPECT(tbl1.GetStats().checks == 6);
+            EXPECT(tbl1.GetStats().mismatches == 0);
+            // Non-pow2 (SampleEvery=7): k=0..3 (4 compareFirst) + k=7,14 -> 6 checks
+            EXPECT(tbl2.GetStats().checks == 6);
+            EXPECT(tbl2.GetStats().mismatches == 0);
+
+            // UntrackClose must invalidate TLS slot immediately so subsequent TryFread returns false.
+            tbl1.UntrackClose(fpA);
+            EXPECT(!tbl1.TryFread(buf, 1, 16, fpA, items));
+
+            // HandBack must invalidate TLS slot immediately.
+            EXPECT(tbl2.HandBack(fpB));
+            EXPECT(!tbl2.TryFread(buf, 1, 16, fpB, items));
+
+            std::fclose(fpA);
+            std::fclose(fpB);
+            tbl1.ResetForTests();
+            tbl2.ResetForTests();
+        }
+
+        std::filesystem::remove(pathA);
+        std::filesystem::remove(pathB);
+    }
 }  // namespace
 
 int main()
@@ -568,6 +627,7 @@ int main()
     TestZeroByteAndHandBackEof();
     TestCheckedShortReadNoSuffixCorruptionAndFailedSeek();
     TestConcurrentReadsAndHandBack();
+    TestTlsStreamCacheAndSamplingMasks();
 
     if (g_failures == 0) {
         std::cout << "test_plugin_file_map: ALL PASSED\n";

@@ -1,6 +1,13 @@
+#include "audio_file_found/audio_file_found.h"
+#include "common/matcher_utils.h"
 #include "common/pe_utils.h"
 #include "enable_parent_index/add_child_matcher.h"
+#include "ini_setting_fast/ini_setting_fast.h"
+#include "large_ref_erase/large_ref_erase.h"
+#include "mod_list_index/mod_list_index.h"
 #include "plugin_file_map/import_classifier.h"
+#include "source_list_fast/source_list_fast.h"
+#include "string_pool_fast/string_pool_fast.h"
 
 #include <cstdint>
 #include <cstring>
@@ -337,6 +344,109 @@ namespace
         return img;
     }
 
+    void VerifyAllMatchersOnImage(
+        const char* label,
+        const plo::match::PeImageView& view,
+        std::uintptr_t expAddChild,
+        std::size_t expLockOff,
+        std::uintptr_t expCall0,
+        std::uintptr_t expCall1,
+        std::uintptr_t expSpLookupCI,
+        std::uintptr_t expSpLookupCS,
+        std::uintptr_t expSpReleaseFree,
+        std::uintptr_t expAudioSink,
+        std::size_t expAudioStreamRefOff,
+        std::uintptr_t expCheckMasters,
+        std::uintptr_t expAddFiles,
+        std::uintptr_t expLookupMod,
+        std::uintptr_t expResolveMasters,
+        std::uintptr_t expSlInternAppend,
+        std::uintptr_t expLargeRefRemove,
+        std::uintptr_t expLargeRefClear,
+        std::uintptr_t expIniGetSetting)
+    {
+        const auto m = plo::epi::FindAndVerifyAddChild(
+            view.text.data, view.text.rva, view.text.size, &view.pdata);
+        EXPECT(m.found);
+        EXPECT(m.addChildRva == expAddChild);
+        EXPECT(m.listLockOffset == expLockOff);
+        EXPECT(m.tailJumpCount == 0);
+        EXPECT(m.callSiteRvas.size() == 2);
+        if (m.callSiteRvas.size() == 2) {
+            EXPECT(m.callSiteRvas[0] == expCall0);
+            EXPECT(m.callSiteRvas[1] == expCall1);
+        }
+
+        const auto sp = plo::strpool::FindAndVerifyStringPool(view);
+        EXPECT(sp.found);
+        EXPECT(sp.lookupCIRva == expSpLookupCI);
+        EXPECT(sp.lookupCSRva == expSpLookupCS);
+        EXPECT(sp.releaseFreeCallSiteRva == expSpReleaseFree);
+
+        const auto af = plo::audio::FindAndVerifyAudioFileFound(view);
+        EXPECT(af.found);
+        EXPECT(af.sinkRva == expAudioSink);
+        EXPECT(af.streamRefCountOffset == expAudioStreamRefOff);
+
+        const auto ml = plo::modlist::FindAndVerifyModList(view);
+        EXPECT(ml.foundCheckMasters && ml.checkMastersRva == expCheckMasters);
+        EXPECT(ml.foundAddFiles && ml.addFilesRva == expAddFiles);
+        EXPECT(ml.foundLookupMod && ml.lookupModRva == expLookupMod);
+        EXPECT(ml.foundResolveMasters && ml.resolveMastersRva == expResolveMasters);
+
+        const auto sl = plo::sourcelist::FindAndVerifySourceList(view);
+        EXPECT(sl.found && sl.internAppendRva == expSlInternAppend);
+
+        const auto lr = plo::largeref::FindAndVerifyLargeRef(view);
+        EXPECT(lr.found && lr.removeRva == expLargeRefRemove && lr.clearRva == expLargeRefClear);
+
+        const auto ini = plo::iniset::FindAndVerifyIniGetSetting(view);
+        EXPECT(ini.found && ini.getSettingRva == expIniGetSetting);
+
+        std::cout << "test_binary_matcher: verified ALL 7 structural matchers on real " << label
+                  << " (AddChild +0x" << std::hex << m.addChildRva
+                  << ", SpCI +0x" << sp.lookupCIRva
+                  << ", Audio +0x" << af.sinkRva
+                  << ", LookupMod +0x" << ml.lookupModRva
+                  << ", SlAppend +0x" << sl.internAppendRva
+                  << ", LargeRef +0x" << lr.removeRva
+                  << ", IniGet +0x" << ini.getSettingRva << std::dec << ")\n";
+    }
+
+    // Loads unpacked Ghidra section dumps (.text, .rdata, .pdata) when PLO_TEST_DUMP_DIR_161170 is set.
+    bool LoadSectionDumpDir161170(const std::filesystem::path& dir, std::vector<std::uint8_t>& img, plo::match::PeImageView& view)
+    {
+        auto readBin = [](const std::filesystem::path& p) -> std::vector<std::uint8_t> {
+            std::ifstream f(p, std::ios::binary);
+            if (!f) return {};
+            return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        };
+        const auto text = readBin(dir / "sky1170_text.bin");
+        const auto rdata = readBin(dir / "sky1170_rdata.bin");
+        const auto pdataRaw = readBin(dir / "sky1170_pdata.bin");
+        if (text.empty() || rdata.empty() || pdataRaw.empty()) return false;
+
+        constexpr std::uintptr_t kTextRva = 0x1000;
+        constexpr std::uintptr_t kRdataRva = 0x174F000;
+        img.assign(kRdataRva + rdata.size(), 0);
+        std::memcpy(img.data() + kTextRva, text.data(), text.size());
+        std::memcpy(img.data() + kRdataRva, rdata.data(), rdata.size());
+
+        view = {};
+        view.imageBase = img.data();
+        view.text = { img.data() + kTextRva, kTextRva, text.size() };
+        view.rdata = { img.data() + kRdataRva, kRdataRva, rdata.size() };
+        const std::size_t cnt = pdataRaw.size() / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
+        const auto* tbl = reinterpret_cast<const IMAGE_RUNTIME_FUNCTION_ENTRY*>(pdataRaw.data());
+        view.pdata.reserve(cnt);
+        for (std::size_t i = 0; i < cnt; ++i) {
+            if (tbl[i].BeginAddress < tbl[i].EndAddress) {
+                view.pdata.push_back({ tbl[i].BeginAddress, tbl[i].EndAddress });
+            }
+        }
+        return true;
+    }
+
     void TestLocalRealBinariesIfPresent()
     {
         struct Target
@@ -348,11 +458,42 @@ namespace
             std::uintptr_t call0;
             std::uintptr_t call1;
             std::size_t hookableStdio;
+            std::uintptr_t spLookupCI;
+            std::uintptr_t spLookupCS;
+            std::uintptr_t spReleaseFree;
+            std::uintptr_t audioSink;
+            std::size_t audioStreamRefOff;
+            std::uintptr_t checkMasters;
+            std::uintptr_t addFiles;
+            std::uintptr_t lookupMod;
+            std::uintptr_t resolveMasters;
+            std::uintptr_t slInternAppend;
+            std::uintptr_t largeRefRemove;
+            std::uintptr_t largeRefClear;
+            std::uintptr_t iniGetSetting;
         };
         const Target targets[] = {
-            { "SE 1.5.97", L"PLO_TEST_EXE_1597", 0x115220, 0x10, 0x10BC92, 0x2708D2, 20 },
-            { "AE 1.6.1170", L"PLO_TEST_EXE_161170", 0x1603B0, 0x18, 0x1585FB, 0x2C5B9C, 28 },
-            { "AE 1.7.104", L"PLO_TEST_EXE_17104", 0x165940, 0x18, 0x15DB8B, 0x2CBA3C, 28 },
+            {
+                "SE 1.5.97", L"PLO_TEST_EXE_1597",
+                0x115220, 0x10, 0x10BC92, 0x2708D2, 20,
+                0xC2A590, 0xC29090, 0xC29F5C, 0x4F6910, 0x0C,
+                0x17C390, 0x16DBB0, 0x16D1B0, 0x17BA60,
+                0x190ED0, 0x2397A0, 0x239830, 0x3104D0,
+            },
+            {
+                "AE 1.6.1170", L"PLO_TEST_EXE_161170",
+                0x1603B0, 0x18, 0x1585FB, 0x2C5B9C, 28,
+                0xCEE1F0, 0xCECA70, 0xCEDB0C, 0x552060, 0x10,
+                0x1C6D40, 0x1B8C00, 0x1B8180, 0x1C6430,
+                0x1DCAB0, 0x28B310, 0x28B380, 0x367270,
+            },
+            {
+                "AE 1.7.104", L"PLO_TEST_EXE_17104",
+                0x165940, 0x18, 0x15DB8B, 0x2CBA3C, 28,
+                0xEB2BB0, 0xEB1430, 0xEB24CC, 0x559E30, 0x10,
+                0x1CC400, 0x1BE1B0, 0x1BD730, 0x1CBAF0,
+                0x1E2170, 0x290AE0, 0x290B50, 0x36D8E0,
+            },
         };
 
         for (const auto& t : targets) {
@@ -367,33 +508,55 @@ namespace
             EXPECT(!img.empty());
             if (img.empty()) continue;
 
-            const auto text = plo::pe::FindSection(img.data(), ".text");
-            const auto pdata = plo::pe::ReadRuntimeFunctions(img.data());
-            EXPECT(text.data != nullptr && text.size > 0x1000000);
-            EXPECT(!pdata.empty());
+            plo::match::PeImageView view{};
+            EXPECT(plo::match::BuildImageView(img.data(), view));
+            EXPECT(view.text.data != nullptr && view.text.size > 0x1000000);
+            EXPECT(!view.pdata.empty());
 
-            const auto m = plo::epi::FindAndVerifyAddChild(text.data, text.rva, text.size, &pdata);
-            EXPECT(m.found);
-            EXPECT(m.addChildRva == t.addChildRva);
-            EXPECT(m.listLockOffset == t.lockOff);
-            EXPECT(m.tailJumpCount == 0);
-            EXPECT(m.callSiteRvas.size() == 2);
-            if (m.callSiteRvas.size() == 2) {
-                EXPECT(m.callSiteRvas[0] == t.call0);
-                EXPECT(m.callSiteRvas[1] == t.call1);
+            VerifyAllMatchersOnImage(
+                t.label, view,
+                t.addChildRva, t.lockOff, t.call0, t.call1,
+                t.spLookupCI, t.spLookupCS, t.spReleaseFree,
+                t.audioSink, t.audioStreamRefOff,
+                t.checkMasters, t.addFiles, t.lookupMod, t.resolveMasters,
+                t.slInternAppend, t.largeRefRemove, t.largeRefClear, t.iniGetSetting);
+
+            // Negative regression test: if another plugin already patched an E9 jump at narrow LookupCS,
+            // FindAndVerifyStringPool MUST reject instead of falling through to wide LookupCSW!
+            {
+                std::vector<std::uint8_t> patchedImg = img;
+                patchedImg[t.spLookupCS] = 0xE9;
+                plo::match::PeImageView patchedView{};
+                EXPECT(plo::match::BuildImageView(patchedImg.data(), patchedView));
+                const auto spHooked = plo::strpool::FindAndVerifyStringPool(patchedView);
+                EXPECT(!spHooked.found);
             }
 
             const auto scan = plo::pe::ScanImports(img.data());
             const auto val = plo::pfm::ValidateStdioImports(scan);
             EXPECT(val.ok);
             EXPECT(val.hookable.size() == t.hookableStdio);
+            bool hasRtDynCast = false;
+            for (const auto& imp : scan.entries) {
+                if (imp.funcName == "__RTDynamicCast") hasRtDynCast = true;
+            }
+            EXPECT(hasRtDynCast);
+        }
 
-            std::cout << "test_binary_matcher: verified real " << t.label
-                      << " (AddChild +0x" << std::hex << m.addChildRva
-                      << ", lockOff +0x" << m.listLockOffset
-                      << ", sites +0x" << (m.callSiteRvas.size() > 0 ? m.callSiteRvas[0] : 0)
-                      << "/+0x" << (m.callSiteRvas.size() > 1 ? m.callSiteRvas[1] : 0)
-                      << ", " << std::dec << val.hookable.size() << " hookable stdio imports)\n";
+        // Optional unpacked section-dump verification for AE 1.6.1170
+        wchar_t dumpBuf[32768]{};
+        const DWORD dlen = GetEnvironmentVariableW(L"PLO_TEST_DUMP_DIR_161170", dumpBuf, static_cast<DWORD>(std::size(dumpBuf)));
+        if (dlen > 0 && dlen < std::size(dumpBuf) && std::filesystem::exists(dumpBuf)) {
+            std::vector<std::uint8_t> img;
+            plo::match::PeImageView view{};
+            if (LoadSectionDumpDir161170(dumpBuf, img, view)) {
+                VerifyAllMatchersOnImage(
+                    "AE 1.6.1170 (unpacked dump)", view,
+                    0x1603B0, 0x18, 0x1585FB, 0x2C5B9C,
+                    0xCEE1F0, 0xCECA70, 0xCEDB0C, 0x552060, 0x10,
+                    0x1C6D40, 0x1B8C00, 0x1B8180, 0x1C6430,
+                    0x1DCAB0, 0x28B310, 0x28B380, 0x367270);
+            }
         }
     }
 }  // namespace

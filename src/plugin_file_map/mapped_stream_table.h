@@ -30,7 +30,7 @@ namespace plo::pfm
     struct Config
     {
         bool enabled = true;
-        int compareFirst = 20000;
+        int compareFirst = 4096;
         int sampleEvery = 256;
     };
 
@@ -168,11 +168,14 @@ namespace plo::pfm
         void SetHostErrno(int code) const noexcept;
         bool SyncCrtFromStreamLocked(FILE* fp, const Stream* s) const noexcept;
         void EraseStreamAfterDirectHandoff(FILE* fp, Stream* expectedStream) noexcept;
+        Stream* FindStreamSharedLocked(FILE* fp) const noexcept;
 
         void EmitLog(const char* fmt, ...) const noexcept;
 
         RealStdio m_crt{};
         Config m_cfg{};
+        bool m_samplePow2 = true;
+        std::uint64_t m_sampleMask = 255;
         LogFn m_logFn;
         IatCheckFn m_iatCheckFn;
         IatTamperFn m_onIatTamperFn;

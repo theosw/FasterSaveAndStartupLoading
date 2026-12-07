@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FasterSaveAndStartupLoading VERSION 1.0.0 LANGUAGES CXX)
+project(FasterSaveAndStartupLoading VERSION 2.0.0 LANGUAGES CXX)
 
 option(PLO_BUILD_STANDALONE "Also build standalone PluginFileMap.dll and EnableParentIndex.dll" OFF)
 option(PLO_BUILD_TESTS "Build automated C++ unit & binary verification tests" ON)
@@ -42,13 +42,26 @@ add_library(plo_epi_core STATIC
 target_include_directories(plo_epi_core PUBLIC src)
 plo_apply_compiler_flags(plo_epi_core)
 
+add_library(plo_v2_modules STATIC
+    src/audio_file_found/audio_file_found.cpp
+    src/dynamic_cast_cache/dynamic_cast_cache.cpp
+    src/esm_bg_prefetch/esm_bg_prefetch.cpp
+    src/ini_setting_fast/ini_setting_fast.cpp
+    src/large_ref_erase/large_ref_erase.cpp
+    src/mod_list_index/mod_list_index.cpp
+    src/source_list_fast/source_list_fast.cpp
+    src/string_pool_fast/string_pool_fast.cpp
+)
+target_include_directories(plo_v2_modules PUBLIC src)
+plo_apply_compiler_flags(plo_v2_modules)
+
 # ---- Default combined SKSE DLL: FasterSaveAndStartupLoading.dll ----
 add_library(FasterSaveAndStartupLoading SHARED
     src/entry_combined.cpp
     src/plugin_file_map/plugin_file_map.cpp
     src/enable_parent_index/enable_parent_index.cpp
 )
-target_link_libraries(FasterSaveAndStartupLoading PRIVATE plo_pfm_core plo_epi_core ole32 shell32)
+target_link_libraries(FasterSaveAndStartupLoading PRIVATE plo_pfm_core plo_epi_core plo_v2_modules ole32 shell32)
 plo_apply_compiler_flags(FasterSaveAndStartupLoading)
 
 # ---- Optional standalone DLL targets ----
@@ -82,8 +95,13 @@ if(PLO_BUILD_TESTS)
     plo_apply_compiler_flags(test_enable_parent_index)
     add_test(NAME test_enable_parent_index COMMAND test_enable_parent_index)
 
+    add_executable(test_v2_cores tests/test_v2_cores.cpp)
+    target_link_libraries(test_v2_cores PRIVATE plo_v2_modules ole32 shell32)
+    plo_apply_compiler_flags(test_v2_cores)
+    add_test(NAME test_v2_cores COMMAND test_v2_cores)
+
     add_executable(test_binary_matcher tests/test_binary_matcher.cpp)
-    target_link_libraries(test_binary_matcher PRIVATE plo_epi_core)
+    target_link_libraries(test_binary_matcher PRIVATE plo_epi_core plo_v2_modules ole32 shell32)
     plo_apply_compiler_flags(test_binary_matcher)
     add_test(NAME test_binary_matcher COMMAND test_binary_matcher)
 endif()

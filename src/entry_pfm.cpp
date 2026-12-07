@@ -67,7 +67,7 @@ __declspec(dllexport) bool SKSEPlugin_Load(const plo::skse::SKSEInterface* skse)
     const std::wstring iniPath = plo::ini::GetPluginIniPath(L"PluginFileMap.ini");
     plo::pfm::Config cfg{};
     cfg.enabled = plo::ini::ReadBool(iniPath, L"General", L"Enabled", true);
-    cfg.compareFirst = std::max(0, plo::ini::ReadInt(iniPath, L"General", L"CompareFirst", 20000));
+    cfg.compareFirst = std::max(0, plo::ini::ReadInt(iniPath, L"General", L"CompareFirst", 4096));
     cfg.sampleEvery = std::max(0, plo::ini::ReadInt(iniPath, L"General", L"SampleEvery", 256));
 
     plo::pfm::Initialize(cfg);
