@@ -272,6 +272,7 @@ namespace plo::strpool
             SpEntry** out, const void* text, std::uint32_t bucket, std::uint32_t length, std::uint32_t size, bool wide)
         {
             o_InsertAtHead(out, text, bucket, length, size, wide);
+            if (!g_globalOn.load(std::memory_order_acquire)) return;
             if (out && *out && bucket < kBuckets && g_pool) {
                 Stripe& st = g_stripes[bucket & 31u];
                 // Per-stripe st.active check closes the race window between g_globalOn=false and Teardown().
@@ -294,6 +295,7 @@ namespace plo::strpool
             SpEntry** out, const void* text, std::uint32_t bucket, std::uint32_t length, std::uint32_t size, bool wide)
         {
             o_AllocEntry(out, text, bucket, length, size, wide);
+            if (!g_globalOn.load(std::memory_order_acquire)) return;
             if (out && *out && bucket < kBuckets && g_pool) {
                 Stripe& st = g_stripes[bucket & 31u];
                 if (g_pool->locks[bucket & 31u].owner == GetCurrentThreadId()) {
@@ -313,7 +315,7 @@ namespace plo::strpool
 
         void Hook_ReleaseFree(void* mm, void* ptr, std::uint32_t a3)
         {
-            if (ptr && g_pool) {
+            if (g_globalOn.load(std::memory_order_acquire) && ptr && g_pool) {
                 auto* e = static_cast<SpEntry*>(ptr);
                 if (!(e->flags & kWideBit)) {
                     const std::uint32_t bucket = e->flags >> 16;
@@ -389,9 +391,10 @@ namespace plo::strpool
                 *out = hit;
                 ++st.ciHits;
             } else {
-                // O(1) duplicate guard on unsampled misses: only walk the bucket chain when the
-                // bucket head differs from expectedHead (e.g. external/unhooked insert or wide head free).
-                if (!doCheck && g_headTracker.NeedsMissWalk(bucket, g_pool->buckets[bucket])) {
+                // O(1) duplicate guard on misses: only walk the bucket chain when the bucket head
+                // differs from expectedHead (runs on both sampled and unsampled misses so OnInsert
+                // can never overwrite an unresynced head with unindexed prefix entries).
+                if (g_headTracker.NeedsMissWalk(bucket, g_pool->buckets[bucket])) {
                     ++st.missWalks;
                     if (SpEntry* dup = VerifyUnsampledMissLocked(
                             g_headTracker,
@@ -552,7 +555,7 @@ namespace plo::strpool
                 SpIncRef(entry);
                 ++stCS.csHits;
             } else {
-                if (!doCheck && g_headTracker.NeedsMissWalk(bCS, g_pool->buckets[bCS])) {
+                if (g_headTracker.NeedsMissWalk(bCS, g_pool->buckets[bCS])) {
                     ++stCS.missWalks;
                     if (SpEntry* dup = VerifyUnsampledMissLocked(
                             g_headTracker,

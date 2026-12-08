@@ -20,9 +20,11 @@ namespace plo::dyncast
             void* inptr, LONG vfDelta, void* srcType, void* targetType, BOOL isReference);
 
         RTDynamicCastFn o_RTDynamicCast = nullptr;
+        void** g_iatSlot = nullptr;
         Config g_cfg{};
         std::atomic<bool> g_installed{ false };
         std::atomic<bool> g_active{ false };
+        std::atomic<bool> g_iatRestored{ false };
         std::uintptr_t g_exeBase = 0;
         std::uintptr_t g_exeEnd = 0;
         bool g_samplePow2 = true;
@@ -94,18 +96,26 @@ namespace plo::dyncast
         {
             const auto vtAddr = reinterpret_cast<std::uintptr_t>(vtable);
             if (vtAddr < g_exeBase + sizeof(void*) || vtAddr >= g_exeEnd) return false;
-            const auto* col = reinterpret_cast<const RttiCompleteObjectLocator* const*>(vtable)[-1];
-            const auto colAddr = reinterpret_cast<std::uintptr_t>(col);
-            if (colAddr < g_exeBase || colAddr + sizeof(RttiCompleteObjectLocator) > g_exeEnd) return false;
-            if (col->signature != 1u || col->cdOffset != 0u) return false;
-            if (col->pClassDescriptor <= 0) return false;
-            const std::uintptr_t chdAddr = g_exeBase + static_cast<std::uint32_t>(col->pClassDescriptor);
-            if (chdAddr < g_exeBase || chdAddr + sizeof(RttiClassHierarchyDescriptor) > g_exeEnd) return false;
-            const auto* chd = reinterpret_cast<const RttiClassHierarchyDescriptor*>(chdAddr);
-            // Skip virtual inheritance hierarchies where vbtable-dependent displacements can vary.
-            if ((chd->attributes & 0x02u) != 0u) return false;
-            return true;
+            __try {
+                const auto* col = reinterpret_cast<const RttiCompleteObjectLocator* const*>(vtable)[-1];
+                const auto colAddr = reinterpret_cast<std::uintptr_t>(col);
+                if (colAddr < g_exeBase || colAddr + sizeof(RttiCompleteObjectLocator) > g_exeEnd) return false;
+                if (col->signature != 1u || col->cdOffset != 0u) return false;
+                if (col->pClassDescriptor <= 0) return false;
+                const std::uintptr_t chdAddr = g_exeBase + static_cast<std::uint32_t>(col->pClassDescriptor);
+                if (chdAddr < g_exeBase || chdAddr + sizeof(RttiClassHierarchyDescriptor) > g_exeEnd) return false;
+                const auto* chd = reinterpret_cast<const RttiClassHierarchyDescriptor*>(chdAddr);
+                // Skip virtual inheritance hierarchies where vbtable-dependent displacements can vary.
+                if ((chd->attributes & 0x02u) != 0u) return false;
+                return true;
+            } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                            ? EXCEPTION_EXECUTE_HANDLER
+                            : EXCEPTION_CONTINUE_SEARCH) {
+                return false;
+            }
         }
+
+        void RestoreIatSlotIfOwned(const char* reason) noexcept;
 
         void* __cdecl Hook_RTDynamicCast(
             void* inptr, LONG vfDelta, void* srcType, void* targetType, BOOL isReference)
@@ -117,7 +127,12 @@ namespace plo::dyncast
                 return o_RTDynamicCast(inptr, vfDelta, srcType, targetType, isReference);
             }
 
-            const void* vtable = *reinterpret_cast<const void* const*>(inptr);
+            // Guard the vtable dereference with SEH matching MSVC's __RTDynamicCast so bad/dangling
+            // pointers delegate to VCRUNTIME140!__RTDynamicCast (preserving __non_rtti_object throws).
+            const void* vtable = nullptr;
+            if (!TryReadVtable(inptr, &vtable)) {
+                return o_RTDynamicCast(inptr, vfDelta, srcType, targetType, isReference);
+            }
             // Restrict caching to vtables inside SkyrimSE.exe so unloaded DLL vtable reuse is impossible.
             if (!IsExeAddress(vtable)) {
                 g_externalVtBypass.fetch_add(1, std::memory_order_relaxed);
@@ -151,6 +166,7 @@ namespace plo::dyncast
                             if (g_active.exchange(false, std::memory_order_acq_rel)) {
                                 Log("[DynamicCastCache] MISMATCH (null): vt=%p src=%p dst=%p truth=%p; disabling",
                                     vtable, srcType, targetType, truth);
+                                RestoreIatSlotIfOwned("mismatch");
                             }
                             return truth;
                         }
@@ -167,6 +183,7 @@ namespace plo::dyncast
                         if (g_active.exchange(false, std::memory_order_acq_rel)) {
                             Log("[DynamicCastCache] MISMATCH: vt=%p src=%p dst=%p fast=%p truth=%p; disabling",
                                 vtable, srcType, targetType, fastRes, truth);
+                            RestoreIatSlotIfOwned("mismatch");
                         }
                         return truth;
                     }
@@ -199,7 +216,33 @@ namespace plo::dyncast
             VirtualProtect(slot, sizeof(void*), oldProtect, &ignored);
             return prev == expectedVal;
         }
+
+        void RestoreIatSlotIfOwned(const char* reason) noexcept
+        {
+            if (!g_iatSlot || !o_RTDynamicCast) return;
+            if (g_iatRestored.exchange(true, std::memory_order_acq_rel)) return;
+            const bool restored = AtomicPatchSlot(
+                g_iatSlot,
+                reinterpret_cast<void*>(o_RTDynamicCast),
+                reinterpret_cast<void*>(&Hook_RTDynamicCast));
+            Log("[DynamicCastCache] %s: %s",
+                reason,
+                restored ? "IAT slot restored to VCRUNTIME140!__RTDynamicCast"
+                         : "IAT slot modified by another module; staying in pass-through mode");
+        }
     }  // namespace
+
+    bool TryReadVtable(const void* inptr, const void** outVtable) noexcept
+    {
+        __try {
+            *outVtable = *reinterpret_cast<const void* const*>(inptr);
+            return true;
+        } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                        ? EXCEPTION_EXECUTE_HANDLER
+                        : EXCEPTION_CONTINUE_SEARCH) {
+            return false;
+        }
+    }
 
     void Install(const Config& cfg)
     {
@@ -261,16 +304,19 @@ namespace plo::dyncast
         }
 
         o_RTDynamicCast = reinterpret_cast<RTDynamicCastFn>(expected);
+        g_iatSlot = iatSlot;
+        g_iatRestored.store(false, std::memory_order_release);
         g_active.store(true, std::memory_order_release);
         if (!AtomicPatchSlot(iatSlot, reinterpret_cast<void*>(&Hook_RTDynamicCast), expected)) {
             g_active.store(false, std::memory_order_release);
+            g_iatSlot = nullptr;
             o_RTDynamicCast = nullptr;
             Log("[DynamicCastCache] [warn] atomic IAT patch failed: skipped");
             return;
         }
 
         g_installed.store(true, std::memory_order_release);
-        Log("[DynamicCastCache] installed: patched %s!__RTDynamicCast (4096-slot TLS cache, exe-vtable guarded, ActiveAfterDataLoad=%d)",
+        Log("[DynamicCastCache] installed: patched %s!__RTDynamicCast (4096-slot TLS cache, exe-vtable guarded, KeepActiveInGame=%d)",
             importDll.c_str(), g_cfg.activeAfterDataLoad ? 1 : 0);
     }
 
@@ -278,6 +324,7 @@ namespace plo::dyncast
     {
         if (g_installed.load(std::memory_order_acquire) && !g_cfg.activeAfterDataLoad) {
             g_active.store(false, std::memory_order_release);
+            RestoreIatSlotIfOwned("kDataLoaded teardown");
         }
     }
 

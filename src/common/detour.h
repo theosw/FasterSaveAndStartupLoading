@@ -181,8 +181,9 @@ namespace plo::hook
         // Publish outOrig before committing the jump so any thread entering the hook sees a valid trampoline.
         std::atomic_thread_fence(std::memory_order_release);
 
+        const std::size_t protLen = (stolen < 8u) ? 8u : stolen;
         DWORD oldProtect = 0;
-        if (!VirtualProtect(dst, stolen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        if (!VirtualProtect(dst, protLen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
             outOrig = nullptr;
             Log("[Detour] %s: VirtualProtect failed (%lu)", label, GetLastError());
             return false;
@@ -204,7 +205,7 @@ namespace plo::hook
         const LONGLONG prev = InterlockedCompareExchange64(reinterpret_cast<volatile LONGLONG*>(dst), newQ, oldQ);
         if (prev != oldQ) {
             DWORD ignored = 0;
-            VirtualProtect(dst, stolen, oldProtect, &ignored);
+            VirtualProtect(dst, protLen, oldProtect, &ignored);
             outOrig = nullptr;
             Log("[Detour] %s: concurrent modification detected during atomic patch", label);
             return false;
@@ -213,8 +214,8 @@ namespace plo::hook
             dst[i] = 0x90;
         }
         DWORD ignored = 0;
-        VirtualProtect(dst, stolen, oldProtect, &ignored);
-        FlushInstructionCache(GetCurrentProcess(), dst, stolen);
+        VirtualProtect(dst, protLen, oldProtect, &ignored);
+        FlushInstructionCache(GetCurrentProcess(), dst, protLen);
         return true;
     }
 

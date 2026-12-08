@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FasterSaveAndStartupLoading VERSION 2.0.0 LANGUAGES CXX)
+project(FasterSaveAndStartupLoading VERSION 2.0.1 LANGUAGES CXX)
 
 option(PLO_BUILD_STANDALONE "Also build standalone PluginFileMap.dll and EnableParentIndex.dll" OFF)
 option(PLO_BUILD_TESTS "Build automated C++ unit & binary verification tests" ON)

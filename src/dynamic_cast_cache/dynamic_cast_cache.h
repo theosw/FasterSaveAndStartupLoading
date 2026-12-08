@@ -9,8 +9,11 @@ namespace plo::dyncast
         bool enabled = true;
         int compareFirst = 128;
         int sampleEvery = 1024;
-        bool activeAfterDataLoad = true;
+        bool activeAfterDataLoad = false;
     };
+
+    // Exposed for CTest SEH verification.
+    bool TryReadVtable(const void* inptr, const void** outVtable) noexcept;
 
     void Install(const Config& cfg);
     void OnDataLoaded();

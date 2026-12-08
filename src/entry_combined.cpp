@@ -64,7 +64,7 @@ namespace
             plo::dyncast::Install(g_cfg.dyncast);
         } else if (g_cfg.dyncast.enabled) {
             plo::Log("[DynamicCastCache] [warn] SKSE messaging listener unavailable/failed; "
-                     "skipping install because ActiveAfterDataLoad=0 requires kDataLoaded");
+                     "skipping install because KeepActiveInGame=0 requires kDataLoaded");
         }
 
         const auto* exeBase = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
@@ -138,6 +138,7 @@ namespace
                 plo::dyncast::LogSummary("kNewGame");
                 break;
             case plo::skse::kMessage_SaveGame:
+                plo::strpool::Teardown("kSaveGame");
                 plo::epi::LogSummary("kSaveGame");
                 plo::pfm::LogSummary("kSaveGame");
                 break;
@@ -202,7 +203,7 @@ __declspec(dllexport) bool SKSEPlugin_Load(const plo::skse::SKSEInterface* skse)
     g_cfg.dyncast.enabled = plo::ini::ReadBool(iniPath, L"DynamicCastCache", L"Enabled", true);
     g_cfg.dyncast.compareFirst = std::max(0, plo::ini::ReadInt(iniPath, L"DynamicCastCache", L"CompareFirst", 128));
     g_cfg.dyncast.sampleEvery = std::max(0, plo::ini::ReadInt(iniPath, L"DynamicCastCache", L"SampleEvery", 1024));
-    g_cfg.dyncast.activeAfterDataLoad = plo::ini::ReadBool(iniPath, L"DynamicCastCache", L"ActiveAfterDataLoad", true);
+    g_cfg.dyncast.activeAfterDataLoad = plo::ini::ReadBool(iniPath, L"DynamicCastCache", L"KeepActiveInGame", false);
 
     g_cfg.modlist.enabled = plo::ini::ReadBool(iniPath, L"ModListIndex", L"Enabled", true);
     g_cfg.modlist.checkMastersChanged = plo::ini::ReadBool(iniPath, L"ModListIndex", L"CheckMastersChanged", true);

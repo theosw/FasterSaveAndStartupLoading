@@ -110,6 +110,6 @@ namespace plo::skse
     inline constexpr std::uint32_t kRuntime_1_7_99 = MakeRuntimeVersion(1, 7, 99, 0);
     inline constexpr std::uint32_t kRuntime_1_7_104 = MakeRuntimeVersion(1, 7, 104, 0);
 
-    inline constexpr std::uint32_t kPluginVersion = MakePluginVersion(2, 0, 0, 0);
-    inline constexpr const char* kPluginVersionString = "2.0.0";
+    inline constexpr std::uint32_t kPluginVersion = MakePluginVersion(2, 0, 1, 0);
+    inline constexpr const char* kPluginVersionString = "2.0.1";
 }  // namespace plo::skse

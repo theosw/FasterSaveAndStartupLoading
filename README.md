@@ -67,7 +67,7 @@ BackgroundCsSeed=1
 Enabled=1
 CompareFirst=128
 SampleEvery=1024
-ActiveAfterDataLoad=1
+KeepActiveInGame=0
 
 [ModListIndex]
 Enabled=1

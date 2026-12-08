@@ -1,5 +1,6 @@
 #include "audio_file_found/audio_file_found.h"
 #include "common/matcher_utils.h"
+#include "dynamic_cast_cache/dynamic_cast_cache.h"
 #include "ini_setting_fast/ini_setting_fast.h"
 #include "large_ref_erase/large_ref_erase.h"
 #include "mod_list_index/mod_list_index.h"
@@ -644,6 +645,25 @@ namespace
         const std::uint8_t ripRel[] = { 0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, 0x44 };
         EXPECT(plo::match::MeasureSafePrologueLen(ripRel, sizeof(ripRel)) == 0);
     }
+
+    // ---- 8. DynamicCastCache SEH vtable read guard ----
+    void TestDynamicCastSehRead()
+    {
+        void* sentinelVt = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x12345678ull));
+        void* fakeObj = sentinelVt;
+        const void* outVt = nullptr;
+        EXPECT(plo::dyncast::TryReadVtable(&fakeObj, &outVt));
+        EXPECT(outVt == sentinelVt);
+
+        // Unreadable / PAGE_NOACCESS pointer must return false via SEH instead of hard-crashing.
+        void* guardPage = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        EXPECT(guardPage != nullptr);
+        if (guardPage) {
+            outVt = sentinelVt;
+            EXPECT(!plo::dyncast::TryReadVtable(guardPage, &outVt));
+            VirtualFree(guardPage, 0, MEM_RELEASE);
+        }
+    }
 }  // namespace
 
 int main()
@@ -655,6 +675,7 @@ int main()
     TestSourceListCore();
     TestLargeRefCore();
     TestPrologueMeasurer();
+    TestDynamicCastSehRead();
 
     if (g_failures == 0) {
         std::cout << "test_v2_cores: ALL PASSED\n";
