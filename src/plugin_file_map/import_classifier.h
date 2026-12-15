@@ -66,6 +66,8 @@ namespace plo::pfm
             "setvbuf",
             "_get_stream_buffer_pointers",
             "_fileno",
+            "_lock_file",
+            "_unlock_file",
             "__stdio_common_vfprintf",
             "__stdio_common_vfprintf_s",
             "__stdio_common_vfprintf_p",
@@ -178,6 +180,13 @@ namespace plo::pfm
             "_ferror",
             "_fgetchar",
             "_fputchar",
+            "_lock_file",
+            "_unlock_file",
+            "_filbuf",
+            "_flsbuf",
+            "_filwbuf",
+            "_flswbuf",
+            "fwide",
         };
         for (const char* p : kStreamPrefixes) {
             if (name.rfind(p, 0) == 0) return true;
@@ -189,7 +198,16 @@ namespace plo::pfm
     {
         const std::string dll = pe::ToLowerAscii(dllName);
         const bool isStdioApiSet = (dll.rfind("api-ms-win-crt-stdio-", 0) == 0);
+        const bool isFilesystemApiSet = (dll.rfind("api-ms-win-crt-filesystem-", 0) == 0);
         const bool isUcrt = (dll == "ucrtbase.dll");
+
+        // AE 1.6+/1.7+ imports _lock_file/_unlock_file (which take FILE*) via api-ms-win-crt-filesystem-l1-1-0.dll.
+        if (isFilesystemApiSet) {
+            if (funcName == "_lock_file" || funcName == "_unlock_file") {
+                return ImportClass::Hooked;
+            }
+            return ImportClass::Ignore;
+        }
         if (!isStdioApiSet && !isUcrt) return ImportClass::Ignore;
 
         if (IsHookedStdioName(funcName)) return ImportClass::Hooked;

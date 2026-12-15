@@ -180,6 +180,11 @@ namespace plo::match
                         pos += 4;
                         continue;
                     }
+                    // mov [rax + disp8], reg  (44/48/4C 89 [mod=01, rm=000] disp8)
+                    if (mod == 1u && rm == 0u && (b0 & 0x01u) == 0 && pos + 4 <= maxLen) {
+                        pos += 4;
+                        continue;
+                    }
                 }
 
                 return 0;

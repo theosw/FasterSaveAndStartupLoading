@@ -616,6 +616,197 @@ namespace
         std::filesystem::remove(pathA);
         std::filesystem::remove(pathB);
     }
+
+    void TestVirtualStreamCeilingBypass()
+    {
+        std::vector<std::uint8_t> data(4096);
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            data[i] = static_cast<std::uint8_t>((i * 53 + 17) & 0xFF);
+        }
+        data[10] = '\n';
+        data[25] = '\n';
+
+        const auto plugPath = MakeTempFile(TempTestDir() / L"vceiling.esm", data);
+        const auto zeroPath = MakeTempFile(TempTestDir() / L"vzero.esl", {});
+        const auto missingPath = TempTestDir() / L"vmissing.esp";
+        const auto txtPath = MakeTempFile(TempTestDir() / L"not_a_plugin.txt", data);
+
+        plo::pfm::MappedStreamTable tbl;
+        tbl.Configure(MakeRealStdio(), { true, 64, 16, true });
+        tbl.SetActive(true);
+        tbl.SetVirtualOpensEnabled(true);
+
+        // 1. Open 9,000 simultaneous virtual streams (far past UCRT's 512 default & 8,192 hard max!)
+        //    and verify an ordinary UCRT FILE* still opens while all 9,000 virtual streams are held!
+        std::vector<FILE*> vstreams;
+        vstreams.reserve(9000);
+        for (int i = 0; i < 9000; ++i) {
+            FILE* vfp = nullptr;
+            int err = 0;
+            const auto st = tbl.TryOpenVirtualWide(
+                plugPath.c_str(), L"rb", FILE_SHARE_READ | FILE_SHARE_WRITE, vfp, err);
+            EXPECT(st == plo::pfm::VirtualOpenStatus::Opened && vfp != nullptr && err == 0);
+            EXPECT(tbl.IsVirtualStream(vfp));
+            vstreams.push_back(vfp);
+        }
+        {
+            const auto st = tbl.GetStats();
+            EXPECT(st.bypassStreamCeiling);
+            EXPECT(st.virtualOpenNow == 9000);
+            EXPECT(st.virtualPeakOpen == 9000);
+            EXPECT(st.files == 1);  // all 9,000 share 1 deduplicated mapping + 1 Win32 handle!
+            EXPECT(st.openMappedStreams == 0);  // zero UCRT FILE* slots consumed!
+        }
+
+        // Ordinary UCRT fopen must still succeed while 9,000 virtual streams are open!
+        FILE* realFp = _wfopen(txtPath.c_str(), L"rb");
+        EXPECT(realFp != nullptr && !tbl.IsVirtualStream(realFp));
+        if (realFp) std::fclose(realFp);
+
+        // Verify sampled reads & seeks on virtual streams
+        {
+            std::uint8_t buf[64]{};
+            for (int i = 0; i < 100; ++i) {
+                FILE* vfp = vstreams[static_cast<std::size_t>(i * 73)];
+                int rc = -1;
+                const long long off = (i * 37) % (static_cast<long long>(data.size()) - 64);
+                EXPECT(tbl.TrySeek(vfp, off, SEEK_SET, rc) && rc == 0);
+                std::size_t items = 0;
+                EXPECT(tbl.TryFread(buf, 1, 64, vfp, items) && items == 64);
+                EXPECT(std::memcmp(buf, data.data() + off, 64) == 0);
+                long pos32 = -1;
+                long long pos64 = -1;
+                EXPECT(tbl.TryFtell(vfp, pos32) && pos32 == off + 64);
+                EXPECT(tbl.TryFtell64(vfp, pos64) && pos64 == off + 64);
+            }
+            const auto st = tbl.GetStats();
+            EXPECT(st.checks >= 64 && st.mismatches == 0);
+        }
+
+        // 2. Full stdio semantics on a virtual stream: ungetc, fgetc, fgets, fread_s, write-reject, setvbuf, fileno
+        {
+            FILE* vfp = vstreams[0];
+            EXPECT(tbl.TryRewind(vfp));
+            int ch = EOF;
+            EXPECT(tbl.TryFgetc(vfp, ch) && ch == static_cast<int>(data[0]));
+            int ug = EOF;
+            EXPECT(tbl.TryUngetc(0x5A, vfp, ug) && ug == 0x5A);
+            long posAfterUngetc = -1;
+            EXPECT(tbl.TryFtell(vfp, posAfterUngetc) && posAfterUngetc == 0);
+            std::uint8_t b3[3]{};
+            std::size_t items = 0;
+            EXPECT(tbl.TryFread(b3, 1, 3, vfp, items) && items == 3);
+            EXPECT(b3[0] == 0x5A && b3[1] == data[1] && b3[2] == data[2]);
+
+            // Seek clears pushback & EOF
+            EXPECT(tbl.TryUngetc('X', vfp, ug) && ug == 'X');
+            int rc = -1;
+            EXPECT(tbl.TrySeek(vfp, 0, SEEK_SET, rc) && rc == 0);
+            char line[32]{};
+            char* gres = nullptr;
+            EXPECT(tbl.TryFgets(line, sizeof(line), vfp, gres) && gres == line);
+            EXPECT(std::memcmp(line, data.data(), 11) == 0 && line[11] == '\0');
+
+            // fread_s overflow sets ERANGE and stays handled (never leaks to UCRT)
+            EXPECT(tbl.TryFreadS(b3, 2, 1, 4, vfp, items) && items == 0);
+            // fread_s near EOF: requesting > bufSize succeeds when remaining bytes fit inside bufSize (matches UCRT!)
+            EXPECT(tbl.TrySeek(vfp, static_cast<long long>(data.size()) - 2, SEEK_SET, rc) && rc == 0);
+            EXPECT(tbl.TryFreadS(b3, 3, 1, 10, vfp, items) && items == 2);
+            EXPECT(b3[0] == data[data.size() - 2] && b3[1] == data[data.size() - 1]);
+
+            // Reject write sets ferror, clearerr clears it
+            EXPECT(tbl.TryRejectWrite(vfp));
+            int ferr = 0;
+            EXPECT(tbl.TryFerror(vfp, ferr) && ferr == 1);
+            EXPECT(tbl.TryClearerr(vfp));
+            EXPECT(tbl.TryFerror(vfp, ferr) && ferr == 0);
+
+            // setvbuf, fflush, fileno, bufptrs, lock/unlock all handled without touching UCRT
+            int out = -1;
+            EXPECT(tbl.TrySetvbuf(vfp, out) && out == 0);
+            EXPECT(tbl.TryFflush(vfp, out) && out == 0);
+            EXPECT(tbl.TryFileno(vfp, out) && out == -1);
+            char** pa = reinterpret_cast<char**>(0x1);
+            char** pb = reinterpret_cast<char**>(0x2);
+            int* pc = reinterpret_cast<int*>(0x3);
+            EXPECT(tbl.TryBufptrs(vfp, &pa, &pb, &pc, out) && out == 0 && pa == nullptr && pb == nullptr && pc == nullptr);
+            EXPECT(tbl.TryLockFile(vfp));
+            EXPECT(tbl.TryUnlockFile(vfp));
+        }
+
+        // 3. Zero-byte plugin, missing plugin, non-plugin, and writable mode
+        {
+            FILE* zfp = nullptr;
+            int err = 0;
+            EXPECT(tbl.TryOpenVirtualWide(zeroPath.c_str(), L"rb", FILE_SHARE_READ | FILE_SHARE_WRITE, zfp, err)
+                   == plo::pfm::VirtualOpenStatus::Opened && zfp != nullptr);
+            std::uint8_t zb[4]{};
+            std::size_t items = 99;
+            EXPECT(tbl.TryFread(zb, 1, 4, zfp, items) && items == 0);
+            int eof = 0;
+            EXPECT(tbl.TryFeof(zfp, eof) && eof == 1);
+            int crc = -1;
+            EXPECT(tbl.TryCloseVirtual(zfp, crc) && crc == 0);
+            // Double close returns EOF safely
+            EXPECT(tbl.TryCloseVirtual(zfp, crc) && crc == EOF);
+
+            FILE* mfp = nullptr;
+            EXPECT(tbl.TryOpenVirtualWide(missingPath.c_str(), L"rb", FILE_SHARE_READ | FILE_SHARE_WRITE, mfp, err)
+                   == plo::pfm::VirtualOpenStatus::Error && mfp == nullptr && err == ENOENT);
+
+            FILE* tfp = nullptr;
+            EXPECT(tbl.TryOpenVirtualWide(txtPath.c_str(), L"rb", FILE_SHARE_READ | FILE_SHARE_WRITE, tfp, err)
+                   == plo::pfm::VirtualOpenStatus::FallbackToCrt && tfp == nullptr);
+
+            FILE* wfp = nullptr;
+            EXPECT(tbl.TryOpenVirtualWide(plugPath.c_str(), L"wb", FILE_SHARE_READ | FILE_SHARE_WRITE, wfp, err)
+                   == plo::pfm::VirtualOpenStatus::FallbackToCrt && wfp == nullptr);
+        }
+
+        // 4. Degraded mode: disabling MapViewOfFile (SetActive(false)) MUST keep stream-ceiling bypass alive
+        //    for BOTH existing AND new opens via Win32 ReadFile fallback! Only SetVirtualOpensEnabled(false) stops new virtual opens.
+        {
+            FILE* vfp = vstreams[1];
+            int rc = -1;
+            EXPECT(tbl.TrySeek(vfp, 512, SEEK_SET, rc) && rc == 0);
+            tbl.SetActive(false);
+
+            // New plugin open STILL uses virtual pool (ReadFile fallback) so 8,192 UCRT ceiling is never hit!
+            FILE* nfp = nullptr;
+            int err = 0;
+            EXPECT(tbl.TryOpenVirtualWide(plugPath.c_str(), L"rb", FILE_SHARE_READ | FILE_SHARE_WRITE, nfp, err)
+                   == plo::pfm::VirtualOpenStatus::Opened && nfp != nullptr);
+            std::uint8_t nbuf[16]{};
+            std::size_t nitems = 0;
+            EXPECT(tbl.TryFread(nbuf, 1, 16, nfp, nitems) && nitems == 16);
+            EXPECT(std::memcmp(nbuf, data.data(), 16) == 0);
+            int nclose = -1;
+            EXPECT(tbl.TryCloseVirtual(nfp, nclose) && nclose == 0);
+
+            // Already-open virtual stream still reads exact bytes via ReadFile (NEVER leaks to UCRT!)
+            std::uint8_t buf[32]{};
+            std::size_t items = 0;
+            EXPECT(tbl.TryFread(buf, 1, 32, vfp, items) && items == 32);
+            EXPECT(std::memcmp(buf, data.data() + 512, 32) == 0);
+            EXPECT(tbl.GetStats().virtualFallbackReads >= 2);
+
+            // Explicit SetVirtualOpensEnabled(false) (e.g. IAT tamper) stops new virtual opens
+            tbl.SetVirtualOpensEnabled(false);
+            FILE* t2 = nullptr;
+            EXPECT(tbl.TryOpenVirtualWide(plugPath.c_str(), L"rb", FILE_SHARE_READ | FILE_SHARE_WRITE, t2, err)
+                   == plo::pfm::VirtualOpenStatus::FallbackToCrt);
+        }
+
+        // 5. CloseAllVirtual closes all 9,000 open virtual streams cleanly
+        const int closedAll = tbl.CloseAllVirtual();
+        EXPECT(closedAll == 9000);
+        EXPECT(tbl.GetStats().virtualOpenNow == 0);
+
+        tbl.ResetForTests();
+        std::filesystem::remove(plugPath);
+        std::filesystem::remove(zeroPath);
+        std::filesystem::remove(txtPath);
+    }
 }  // namespace
 
 int main()
@@ -628,6 +819,7 @@ int main()
     TestCheckedShortReadNoSuffixCorruptionAndFailedSeek();
     TestConcurrentReadsAndHandBack();
     TestTlsStreamCacheAndSamplingMasks();
+    TestVirtualStreamCeilingBypass();
 
     if (g_failures == 0) {
         std::cout << "test_plugin_file_map: ALL PASSED\n";

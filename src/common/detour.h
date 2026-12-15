@@ -117,6 +117,47 @@ namespace plo::hook
             std::memcpy(dst + 6, &targetAddr, 8);
         }
 
+        // Allocates a non-executable PAGE_READWRITE 4 KiB page within +/-2 GiB of nearAddr
+        // for RIP-relative data flags (W^X clean).
+        static std::uint8_t* AllocNearbyRWPage(std::uintptr_t nearAddr)
+        {
+            constexpr std::size_t kPageSize = 4096;
+            const std::uintptr_t lo =
+                (nearAddr > 0x70000000ull) ? (nearAddr - 0x70000000ull) : 0x10000ull;
+            const std::uintptr_t hi = nearAddr + 0x70000000ull;
+
+            auto tryRange = [&](std::uintptr_t start, std::uintptr_t end) -> std::uint8_t* {
+                std::uintptr_t cur = (start + 0xFFFFull) & ~std::uintptr_t{ 0xFFFFull };
+                while (cur < end) {
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0) {
+                        break;
+                    }
+                    const std::uintptr_t regionEnd =
+                        reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                    if (mbi.State == MEM_FREE && mbi.RegionSize >= kPageSize) {
+                        const std::uintptr_t base =
+                            (std::max(cur, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress)) + 0xFFFFull) &
+                            ~std::uintptr_t{ 0xFFFFull };
+                        if (base + kPageSize <= regionEnd) {
+                            void* mem = VirtualAlloc(
+                                reinterpret_cast<void*>(base), kPageSize,
+                                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                            if (mem) {
+                                return static_cast<std::uint8_t*>(mem);
+                            }
+                        }
+                    }
+                    if (regionEnd <= cur) break;
+                    cur = (regionEnd + 0xFFFFull) & ~std::uintptr_t{ 0xFFFFull };
+                }
+                return nullptr;
+            };
+
+            if (auto* p = tryRange(nearAddr, hi)) return p;
+            return tryRange(lo, nearAddr);
+        }
+
     private:
         struct Slab
         {

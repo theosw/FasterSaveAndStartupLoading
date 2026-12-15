@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FasterSaveAndStartupLoading VERSION 2.0.1 LANGUAGES CXX)
+project(FasterSaveAndStartupLoading VERSION 2.1.0 LANGUAGES CXX)
 
 option(PLO_BUILD_STANDALONE "Also build standalone PluginFileMap.dll and EnableParentIndex.dll" OFF)
 option(PLO_BUILD_TESTS "Build automated C++ unit & binary verification tests" ON)
@@ -43,12 +43,18 @@ target_include_directories(plo_epi_core PUBLIC src)
 plo_apply_compiler_flags(plo_epi_core)
 
 add_library(plo_v2_modules STATIC
+    src/active_effect_compare/active_effect_compare.cpp
+    src/all_forms_presize/all_forms_presize.cpp
     src/audio_file_found/audio_file_found.cpp
     src/dynamic_cast_cache/dynamic_cast_cache.cpp
     src/esm_bg_prefetch/esm_bg_prefetch.cpp
+    src/form_array_batch/form_array_batch.cpp
     src/ini_setting_fast/ini_setting_fast.cpp
+    src/inlined_mod_lookup/inlined_mod_lookup.cpp
+    src/io_manager_fast/io_manager_fast.cpp
     src/large_ref_erase/large_ref_erase.cpp
     src/mod_list_index/mod_list_index.cpp
+    src/region_list_fast/region_list_fast.cpp
     src/source_list_fast/source_list_fast.cpp
     src/string_pool_fast/string_pool_fast.cpp
 )
@@ -99,6 +105,11 @@ if(PLO_BUILD_TESTS)
     target_link_libraries(test_v2_cores PRIVATE plo_v2_modules ole32 shell32)
     plo_apply_compiler_flags(test_v2_cores)
     add_test(NAME test_v2_cores COMMAND test_v2_cores)
+
+    add_executable(test_v21_cores tests/test_v21_cores.cpp)
+    target_link_libraries(test_v21_cores PRIVATE plo_v2_modules ole32 shell32)
+    plo_apply_compiler_flags(test_v21_cores)
+    add_test(NAME test_v21_cores COMMAND test_v21_cores)
 
     add_executable(test_binary_matcher tests/test_binary_matcher.cpp)
     target_link_libraries(test_binary_matcher PRIVATE plo_epi_core plo_v2_modules ole32 shell32)

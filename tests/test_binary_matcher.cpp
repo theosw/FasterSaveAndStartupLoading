@@ -1,11 +1,17 @@
+#include "active_effect_compare/active_effect_compare.h"
+#include "all_forms_presize/all_forms_presize.h"
 #include "audio_file_found/audio_file_found.h"
 #include "common/matcher_utils.h"
 #include "common/pe_utils.h"
 #include "enable_parent_index/add_child_matcher.h"
+#include "form_array_batch/form_array_batch.h"
 #include "ini_setting_fast/ini_setting_fast.h"
+#include "inlined_mod_lookup/inlined_mod_lookup.h"
+#include "io_manager_fast/io_manager_fast.h"
 #include "large_ref_erase/large_ref_erase.h"
 #include "mod_list_index/mod_list_index.h"
 #include "plugin_file_map/import_classifier.h"
+#include "region_list_fast/region_list_fast.h"
 #include "source_list_fast/source_list_fast.h"
 #include "string_pool_fast/string_pool_fast.h"
 
@@ -344,6 +350,27 @@ namespace
         return img;
     }
 
+    struct V21Expected
+    {
+        std::uintptr_t aeCompare = 0;
+        std::uintptr_t aeEffGetName = 0;
+        std::uintptr_t aeNameGetCStr = 0;
+        std::uintptr_t regLookup = 0;
+        std::uintptr_t regCallSite = 0;
+        bool expectAeOnlyModules = false;
+        std::uintptr_t inlinedLoopStart = 0;
+        std::uintptr_t inlinedLoopEnd = 0;
+        std::uintptr_t arr718IdxSite = 0;
+        std::uintptr_t arr718Col = 0;
+        std::uintptr_t arr718LoadFiles = 0;
+        std::uintptr_t allFormsPtr = 0;
+        std::uintptr_t allFormsGrow = 0;
+        std::uintptr_t ioVtable = 0;
+        std::uintptr_t ioMgrPtr = 0;
+        std::uintptr_t ioClear = 0;
+        std::uintptr_t ioGetNext = 0;
+    };
+
     void VerifyAllMatchersOnImage(
         const char* label,
         const plo::match::PeImageView& view,
@@ -363,7 +390,8 @@ namespace
         std::uintptr_t expSlInternAppend,
         std::uintptr_t expLargeRefRemove,
         std::uintptr_t expLargeRefClear,
-        std::uintptr_t expIniGetSetting)
+        std::uintptr_t expIniGetSetting,
+        const V21Expected& v21)
     {
         const auto m = plo::epi::FindAndVerifyAddChild(
             view.text.data, view.text.rva, view.text.size, &view.pdata);
@@ -403,14 +431,47 @@ namespace
         const auto ini = plo::iniset::FindAndVerifyIniGetSetting(view);
         EXPECT(ini.found && ini.getSettingRva == expIniGetSetting);
 
-        std::cout << "test_binary_matcher: verified ALL 7 structural matchers on real " << label
+        // ---- v2.1.0 structural matchers ----
+        const auto ae = plo::aecmp::FindAndVerifyActiveEffectCompare(view);
+        EXPECT(ae.found);
+        EXPECT(ae.compareRva == v21.aeCompare);
+        EXPECT(ae.effGetNameObjRva == v21.aeEffGetName);
+        EXPECT(ae.nameObjGetCStrRva == v21.aeNameGetCStr);
+
+        const auto reg = plo::regionlist::FindAndVerifyRegionListLookup(view);
+        EXPECT(reg.found);
+        EXPECT(reg.lookupRva == v21.regLookup);
+        EXPECT(reg.callSiteRva == v21.regCallSite);
+
+        const auto iml = plo::inlinedmod::FindAndVerifyInlinedModLookup(view);
+        const auto fb = plo::formbatch::FindAndVerifyFormArrayBatch(view);
+        const auto afp = plo::allforms::FindAndVerifyAllFormsPresize(view);
+        const auto io = plo::iomgr::FindAndVerifyIoManagerFastMap(view);
+
+        if (v21.expectAeOnlyModules) {
+            EXPECT(iml.found && iml.loopStartRva == v21.inlinedLoopStart && iml.loopEndRva == v21.inlinedLoopEnd);
+            EXPECT(fb.found && fb.idxSiteRva == v21.arr718IdxSite &&
+                   fb.constructObjListRva == v21.arr718Col && fb.loadFilesRva == v21.arr718LoadFiles);
+            EXPECT(afp.found && afp.loadFilesRva == v21.arr718LoadFiles &&
+                   afp.allFormsPtrRva == v21.allFormsPtr && afp.allFormsGrowRva == v21.allFormsGrow);
+            EXPECT(io.found && io.vtableRva == v21.ioVtable && io.ioMgrPtrRva == v21.ioMgrPtr &&
+                   io.clearRva == v21.ioClear && io.getNextRva == v21.ioGetNext);
+        } else {
+            // SE 1.5.97 must cleanly fail closed on AE-only modules rather than mis-matching!
+            EXPECT(!iml.found);
+            EXPECT(!fb.found);
+            EXPECT(!afp.found);
+            EXPECT(!io.found);
+        }
+
+        std::cout << "test_binary_matcher: verified ALL 13 structural matchers on real " << label
                   << " (AddChild +0x" << std::hex << m.addChildRva
-                  << ", SpCI +0x" << sp.lookupCIRva
-                  << ", Audio +0x" << af.sinkRva
-                  << ", LookupMod +0x" << ml.lookupModRva
-                  << ", SlAppend +0x" << sl.internAppendRva
-                  << ", LargeRef +0x" << lr.removeRva
-                  << ", IniGet +0x" << ini.getSettingRva << std::dec << ")\n";
+                  << ", AeCmp +0x" << ae.compareRva
+                  << ", Region +0x" << reg.lookupRva
+                  << ", InlMod +0x" << iml.loopStartRva
+                  << ", Arr718 +0x" << fb.idxSiteRva
+                  << ", AllFormsGrow +0x" << afp.allFormsGrowRva
+                  << ", IoMgrVT +0x" << io.vtableRva << std::dec << ")\n";
     }
 
     // Loads unpacked Ghidra section dumps (.text, .rdata, .pdata) when PLO_TEST_DUMP_DIR_161170 is set.
@@ -471,6 +532,7 @@ namespace
             std::uintptr_t largeRefRemove;
             std::uintptr_t largeRefClear;
             std::uintptr_t iniGetSetting;
+            V21Expected v21;
         };
         const Target targets[] = {
             {
@@ -479,20 +541,31 @@ namespace
                 0xC2A590, 0xC29090, 0xC29F5C, 0x4F6910, 0x0C,
                 0x17C390, 0x16DBB0, 0x16D1B0, 0x17BA60,
                 0x190ED0, 0x2397A0, 0x239830, 0x3104D0,
+                { 0x53F5F0, 0x0F85E0, 0x1BAEA0, 0x2029C0, 0x10AE80, false },
             },
             {
                 "AE 1.6.1170", L"PLO_TEST_EXE_161170",
-                0x1603B0, 0x18, 0x1585FB, 0x2C5B9C, 28,
+                0x1603B0, 0x18, 0x1585FB, 0x2C5B9C, 30,
                 0xCEE1F0, 0xCECA70, 0xCEDB0C, 0x552060, 0x10,
                 0x1C6D40, 0x1B8C00, 0x1B8180, 0x1C6430,
                 0x1DCAB0, 0x28B310, 0x28B380, 0x367270,
+                {
+                    0x5ADD70, 0x143480, 0x2078B0, 0x24FD30, 0x15759B, true,
+                    0x1BA640, 0x1BA66B, 0x1BC5F1, 0x1BB6C0, 0x1B96E0,
+                    0x20FBB88, 0x1E2670, 0x19CDBE8, 0x3275DF0, 0xE00610, 0xDFFC60,
+                },
             },
             {
                 "AE 1.7.104", L"PLO_TEST_EXE_17104",
-                0x165940, 0x18, 0x15DB8B, 0x2CBA3C, 28,
+                0x165940, 0x18, 0x15DB8B, 0x2CBA3C, 30,
                 0xEB2BB0, 0xEB1430, 0xEB24CC, 0x559E30, 0x10,
                 0x1CC400, 0x1BE1B0, 0x1BD730, 0x1CBAF0,
                 0x1E2170, 0x290AE0, 0x290B50, 0x36D8E0,
+                {
+                    0x5BC8A0, 0x148A10, 0x20D100, 0x2555A0, 0x15CB2B, true,
+                    0x1BFBF0, 0x1BFC1B, 0x1C1BA1, 0x1C0C70, 0x1BEC90,
+                    0x21A3808, 0x1E7D30, 0x1A68FD8, 0x331F570, 0xFC59F0, 0xFC5040,
+                },
             },
         };
 
@@ -519,17 +592,87 @@ namespace
                 t.spLookupCI, t.spLookupCS, t.spReleaseFree,
                 t.audioSink, t.audioStreamRefOff,
                 t.checkMasters, t.addFiles, t.lookupMod, t.resolveMasters,
-                t.slInternAppend, t.largeRefRemove, t.largeRefClear, t.iniGetSetting);
+                t.slInternAppend, t.largeRefRemove, t.largeRefClear, t.iniGetSetting,
+                t.v21);
 
-            // Negative regression test: if another plugin already patched an E9 jump at narrow LookupCS,
-            // FindAndVerifyStringPool MUST reject instead of falling through to wide LookupCSW!
+            // Install-order regression test: after AllFormsTablePresize detours LoadFiles prologue,
+            // FormArray718BatchReverse MUST still match cleanly!
+            if (t.v21.expectAeOnlyModules) {
+                std::vector<std::uint8_t> afterAllFormsImg = img;
+                afterAllFormsImg[t.v21.arr718LoadFiles] = 0xE9;
+                plo::match::PeImageView afterView{};
+                EXPECT(plo::match::BuildImageView(afterAllFormsImg.data(), afterView));
+                const auto afAfter = plo::allforms::FindAndVerifyAllFormsPresize(afterView);
+                EXPECT(!afAfter.found);
+                EXPECT(afAfter.failReason != nullptr);
+                EXPECT(plo::formbatch::FindAndVerifyFormArrayBatch(afterView).found);
+
+                // Coexistence regression test: simulate SSE Engine Fixes FormCaching=true overwriting
+                // ALL E8 call sites inside every AllForms (+0x08) user function (SetFormID / AddToAllForms)
+                // to jump outside .text. AllFormsTablePresize MUST still resolve the exact AllForms::grow
+                // via the TESForm TU fallback!
+                std::vector<std::uint8_t> efImg = img;
+                plo::match::PeImageView efView{};
+                EXPECT(plo::match::BuildImageView(efImg.data(), efView));
+                const auto afRefs = plo::match::FindRipRefs(
+                    efView.text.data, efView.text.rva, efView.text.size, t.v21.allFormsPtr);
+                std::size_t patchedCalls = 0;
+                for (const std::uintptr_t refOp : afRefs) {
+                    const std::size_t opOff = refOp - efView.text.rva;
+                    const bool isPlus8 = (opOff >= 1 && opOff + 10 <= efView.text.size &&
+                        efView.text.data[opOff - 1] == 0x48 &&
+                        efView.text.data[opOff] == 0x8B &&
+                        efView.text.data[opOff + 1] == 0x0D &&
+                        efView.text.data[opOff + 6] == 0x48 &&
+                        efView.text.data[opOff + 7] == 0x83 &&
+                        efView.text.data[opOff + 8] == 0xC1 &&
+                        efView.text.data[opOff + 9] == 0x08);
+                    if (!isPlus8) continue;
+                    const auto* fn = plo::pe::FindRuntimeFunction(efView.pdata, refOp);
+                    if (!fn) continue;
+                    const std::size_t fOff = fn->beginRva - efView.text.rva;
+                    const std::size_t fLen = fn->endRva - fn->beginRva;
+                    const auto calls = plo::match::CollectDirectCalls(
+                        efView.text.data + fOff, fn->beginRva, fLen, efView.text.rva, efView.text.size, &efView.pdata);
+                    for (const auto& c : calls) {
+                        // Redirect every call in AllForms +8 users outside .text (EngineFixes SKSE trampoline)
+                        const std::int32_t outOfTextDisp = 0x50000000;
+                        std::memcpy(efImg.data() + c.siteRva + 1, &outOfTextDisp, 4);
+                        ++patchedCalls;
+                    }
+                }
+                EXPECT(patchedCalls >= 3);
+                const auto afEf = plo::allforms::FindAndVerifyAllFormsPresize(efView);
+                EXPECT(afEf.found);
+                EXPECT(afEf.usedTuFallback);
+                EXPECT(afEf.loadFilesRva == t.v21.arr718LoadFiles);
+                EXPECT(afEf.allFormsPtrRva == t.v21.allFormsPtr);
+                EXPECT(afEf.allFormsGrowRva == t.v21.allFormsGrow);
+
+                // Negative test: if AllForms::grow itself is detoured, TU fallback MUST fail closed!
+                efImg[t.v21.allFormsGrow] = 0xE9;
+                const auto afBadGrow = plo::allforms::FindAndVerifyAllFormsPresize(efView);
+                EXPECT(!afBadGrow.found);
+                EXPECT(afBadGrow.failReason != nullptr);
+            }
+
+            // Negative regression tests: already-hooked prologues must cause clean rejection!
             {
                 std::vector<std::uint8_t> patchedImg = img;
                 patchedImg[t.spLookupCS] = 0xE9;
+                patchedImg[t.v21.aeCompare] = 0xE9;
+                if (t.v21.expectAeOnlyModules) {
+                    patchedImg[t.v21.ioGetNext] = 0xE9;
+                    patchedImg[t.v21.arr718LoadFiles] = 0xE9;
+                }
                 plo::match::PeImageView patchedView{};
                 EXPECT(plo::match::BuildImageView(patchedImg.data(), patchedView));
-                const auto spHooked = plo::strpool::FindAndVerifyStringPool(patchedView);
-                EXPECT(!spHooked.found);
+                EXPECT(!plo::strpool::FindAndVerifyStringPool(patchedView).found);
+                EXPECT(!plo::aecmp::FindAndVerifyActiveEffectCompare(patchedView).found);
+                if (t.v21.expectAeOnlyModules) {
+                    EXPECT(!plo::iomgr::FindAndVerifyIoManagerFastMap(patchedView).found);
+                    EXPECT(!plo::allforms::FindAndVerifyAllFormsPresize(patchedView).found);
+                }
             }
 
             const auto scan = plo::pe::ScanImports(img.data());
@@ -550,12 +693,41 @@ namespace
             std::vector<std::uint8_t> img;
             plo::match::PeImageView view{};
             if (LoadSectionDumpDir161170(dumpBuf, img, view)) {
+                const V21Expected v21_161170{
+                    0x5ADD70, 0x143480, 0x2078B0, 0x24FD30, 0x15759B, true,
+                    0x1BA640, 0x1BA66B, 0x1BC5F1, 0x1BB6C0, 0x1B96E0,
+                    0x20FBB88, 0x1E2670, 0x19CDBE8, 0x3275DF0, 0xE00610, 0xDFFC60,
+                };
                 VerifyAllMatchersOnImage(
                     "AE 1.6.1170 (unpacked dump)", view,
                     0x1603B0, 0x18, 0x1585FB, 0x2C5B9C,
                     0xCEE1F0, 0xCECA70, 0xCEDB0C, 0x552060, 0x10,
                     0x1C6D40, 0x1B8C00, 0x1B8180, 0x1C6430,
-                    0x1DCAB0, 0x28B310, 0x28B380, 0x367270);
+                    0x1DCAB0, 0x28B310, 0x28B380, 0x367270,
+                    v21_161170);
+
+                // EngineFixes FormCaching coexistence test on AE 1.6.1170 unpacked dump:
+                // Overwrite all 3 AllForms::insert call sites (0x1DDC10, 0x1DDC61, 0x1E160E)
+                // and both RemoveAt call sites (0x1DDBB8, 0x1E15AC) with out-of-.text jumps.
+                {
+                    const std::uintptr_t efSites[] = { 0x1DDBB8, 0x1DDC10, 0x1DDC61, 0x1E15AC, 0x1E160E };
+                    for (const std::uintptr_t site : efSites) {
+                        EXPECT(img[site] == 0xE8);
+                        const std::int32_t outOfTextDisp = 0x50000000;
+                        std::memcpy(img.data() + site + 1, &outOfTextDisp, 4);
+                    }
+                    const auto afEf = plo::allforms::FindAndVerifyAllFormsPresize(view);
+                    EXPECT(afEf.found);
+                    EXPECT(afEf.usedTuFallback);
+                    EXPECT(afEf.loadFilesRva == 0x1B96E0);
+                    EXPECT(afEf.allFormsPtrRva == 0x20FBB88);
+                    EXPECT(afEf.allFormsGrowRva == 0x1E2670);
+
+                    img[0x1E2670] = 0xE9;
+                    const auto afBad = plo::allforms::FindAndVerifyAllFormsPresize(view);
+                    EXPECT(!afBad.found);
+                    EXPECT(afBad.failReason != nullptr);
+                }
             }
         }
     }
